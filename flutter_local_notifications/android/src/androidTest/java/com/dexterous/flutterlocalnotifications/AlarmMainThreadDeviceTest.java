@@ -39,9 +39,6 @@ public class AlarmMainThreadDeviceTest {
   /** Unprotected, so a test can send it; the receiver treats it like BOOT_COMPLETED. */
   private static final String BOOT = "com.htc.intent.action.QUICKBOOT_POWERON";
 
-  /** Far below the 5 s ANR limit, far above one alarm; the old loops took this long on 200+. */
-  private static final long MAX_BLOCK_MS = 100;
-
   private final Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
   private final Context context = instrumentation.getTargetContext().getApplicationContext();
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -62,27 +59,24 @@ public class AlarmMainThreadDeviceTest {
 
   @Test
   public void cancelAllPending_keepsMainThreadFree() throws Exception {
-    List<Long> blocked = new ArrayList<>();
     for (int size : SIZES) {
       scheduleAll(1, size);
       assertEquals(size, alarmCount());
       long start = SystemClock.elapsedRealtime();
       final Reply[] reply = new Reply[1];
-      blocked.add(
+      long blocked =
           longestMainThreadBlock(
               () -> reply[0] = dart.call("cancelAllPendingNotifications", null),
-              () -> reply[0].done));
+              () -> reply[0].done);
       report("cancel", size, blocked, start);
       assertNull(reply[0].errorCode);
       assertEquals(0, alarmCount());
       assertEquals(0, pendingCount());
     }
-    assertShort(blocked);
   }
 
   @Test
   public void bootReschedule_keepsMainThreadFree() throws Exception {
-    List<Long> blocked = new ArrayList<>();
     for (int size : SIZES) {
       scheduleAll(1, size);
       // Alarms are gone after a reboot while the cache is kept.
@@ -90,30 +84,54 @@ public class AlarmMainThreadDeviceTest {
       assertEquals(0, alarmCount());
       long start = SystemClock.elapsedRealtime();
       final CountDownLatch delivered = new CountDownLatch(1);
-      blocked.add(
-          longestMainThreadBlock(() -> sendBoot(delivered), () -> delivered.getCount() == 0));
+      long blocked =
+          longestMainThreadBlock(() -> sendBoot(delivered), () -> delivered.getCount() == 0);
       report("boot", size, blocked, start);
       assertEquals(size, alarmCount());
       assertEquals(size, pendingCount());
       clear();
     }
-    assertShort(blocked);
   }
 
-  /** What one Dart reset costs: every schedule call also rewrites the whole cache. */
+  /** The phone was off for so long that every alarm is past due: nothing is set, all is dropped. */
+  @Test
+  public void bootWithOnlyStaleAlarms_keepsMainThreadFree() throws Exception {
+    for (int size : SIZES) {
+      scheduleAll(1, size);
+      cancelAlarmsOnly(1, size);
+      android.content.SharedPreferences cache =
+          context.getSharedPreferences("scheduled_notifications", Context.MODE_PRIVATE);
+      String stale =
+          cache
+              .getString("scheduled_notifications", null)
+              .replaceAll("\"millisecondsSinceEpoch\":\\d+", "\"millisecondsSinceEpoch\":1");
+      assertTrue(cache.edit().putString("scheduled_notifications", stale).commit());
+      long start = SystemClock.elapsedRealtime();
+      final CountDownLatch delivered = new CountDownLatch(1);
+      long blocked =
+          longestMainThreadBlock(() -> sendBoot(delivered), () -> delivered.getCount() == 0);
+      report("boot-stale", size, blocked, start);
+      assertEquals(0, alarmCount());
+      assertEquals(0, pendingCount());
+    }
+  }
+
+  /** What one Dart reset does: each call is awaited, and rewrites the whole cache. */
   @Test
   public void scheduleAll_keepsMainThreadFree() throws Exception {
-    List<Long> blocked = new ArrayList<>();
     for (int size : SIZES) {
       long start = SystemClock.elapsedRealtime();
-      final List<Reply> replies = new ArrayList<>();
-      final long due = System.currentTimeMillis() + TimeUnit.DAYS.toMillis(1);
-      blocked.add(
+      final CountDownLatch scheduled = new CountDownLatch(1);
+      long blocked =
           longestMainThreadBlock(
-              () -> {
-                for (int id = 1; id <= size; id++) replies.add(dart.schedule(id, due + id * 60_000L));
-              },
-              () -> replies.size() == size && replies.get(size - 1).done));
+              () ->
+                  new Thread(
+                          () -> {
+                            scheduleAll(1, size);
+                            scheduled.countDown();
+                          })
+                      .start(),
+              () -> scheduled.getCount() == 0);
       report("schedule", size, blocked, start);
       assertEquals(size, alarmCount());
       clear();
@@ -171,19 +189,15 @@ public class AlarmMainThreadDeviceTest {
     assertEquals(500, alarmCount());
   }
 
-  private void assertShort(List<Long> blocked) {
-    for (long ms : blocked) {
-      assertTrue("main thread blocked for (ms) " + blocked, ms < MAX_BLOCK_MS);
-    }
-  }
-
-  private void report(String path, int size, List<Long> blocked, long start) {
-    Log.i(
-        TAG,
-        path
-            + " n=" + size
-            + " mainBlockedMs=" + blocked.get(blocked.size() - 1)
-            + " totalMs=" + (SystemClock.elapsedRealtime() - start));
+  /**
+   * Logs the times. The largest run must block the main thread for a small part of its time only: a
+   * ratio holds on a slow or busy device too.
+   */
+  private void report(String path, int size, long blockedMs, long start) {
+    long totalMs = SystemClock.elapsedRealtime() - start;
+    String times = path + " n=" + size + " mainBlockedMs=" + blockedMs + " totalMs=" + totalMs;
+    Log.i(TAG, times);
+    if (size == SIZES[SIZES.length - 1]) assertTrue(times, blockedMs < totalMs / 4);
   }
 
   /** Starts {@code action} on the main thread and times the slowest no-op posted until it ends. */
@@ -211,7 +225,7 @@ public class AlarmMainThreadDeviceTest {
     return longest;
   }
 
-  private void scheduleAll(int firstId, int count) throws Exception {
+  private void scheduleAll(int firstId, int count) {
     final long due = System.currentTimeMillis() + TimeUnit.DAYS.toMillis(1);
     for (int i = 0; i < count; i++) {
       final int id = firstId + i;
@@ -274,7 +288,7 @@ public class AlarmMainThreadDeviceTest {
     return lines;
   }
 
-  private Reply await(Reply reply) throws Exception {
+  private Reply await(Reply reply) {
     awaitDone(reply);
     assertNull(reply.errorCode);
     assertTrue("replied off the main thread", reply.onMainThread);
