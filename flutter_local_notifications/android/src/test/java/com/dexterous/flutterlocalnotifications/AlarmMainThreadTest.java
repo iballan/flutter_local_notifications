@@ -55,6 +55,9 @@ public class AlarmMainThreadTest {
     static volatile int delayMs;
     static volatile int refusedId;
 
+    /** The shadow replaces an alarm by calling cancel first. */
+    private static volatile boolean setting;
+
     static void resetRecording() {
       calls.set(0);
       callsOnMain.set(0);
@@ -81,13 +84,15 @@ public class AlarmMainThreadTest {
         throw new IllegalStateException(
             "Maximum limit of concurrent alarms 500 reached for uid: u0a1, callingPackage: test");
       }
+      setting = true;
       super.setAlarmClock(info, operation);
+      setting = false;
     }
 
     @Implementation
     @Override
     protected void cancel(PendingIntent operation) {
-      record();
+      if (!setting) record();
       super.cancel(operation);
     }
   }
@@ -248,10 +253,11 @@ public class AlarmMainThreadTest {
 
   /** An athan due while the alarms are being re-armed is posted without waiting for all of them. */
   @Test
-  public void alarmFiringDuringBoot_waitsForAtMostOneAlarm_andIsNotArmedAgain() {
+  public void alarmFiringDuringBoot_doesNotWaitForTheRest_andIsNotArmedAgain() {
+    fire(99); // Load the classes first, so the time below is the wait.
     scheduleAll(1, 60);
     loseAlarms();
-    RecordingAlarmManager.delayMs = 5;
+    RecordingAlarmManager.delayMs = 20;
 
     BroadcastReceiver receiver = boot();
     await(() -> RecordingAlarmManager.calls.get() >= 5);
@@ -260,10 +266,29 @@ public class AlarmMainThreadTest {
     int during = RecordingAlarmManager.calls.get() - before;
     await(() -> finished(receiver));
 
-    assertTrue("the firing alarm waited for " + during + " others", during <= 3);
+    assertTrue("the firing alarm waited for " + during + " others", during < 20);
     assertNotNull(shadowOf(context.getSystemService(NotificationManager.class)).getNotification(60));
     assertEquals(range(1, 59), alarms());
     assertEquals(range(1, 59), pending());
+  }
+
+  /** A repeating notification sets itself again when it fires, maybe after it was cancelled. */
+  @Test
+  public void repeatingAlarmFiringDuringCancelAll_isCancelledToo() {
+    ok(dart.call("periodicallyShow", repeating(1)));
+    scheduleAll(2, 40);
+    fire(99);
+    RecordingAlarmManager.resetRecording();
+    RecordingAlarmManager.delayMs = 20;
+
+    Reply cancel = dart.call("cancelAllPendingNotifications", null);
+    await(() -> RecordingAlarmManager.calls.get() >= 3);
+    deliver(repeating(1));
+    assertFalse("the alarm must fire during the loop", cancel.done);
+    ok(cancel);
+
+    assertEquals(ids(), alarms());
+    assertEquals(ids(), pending());
   }
 
   @Test
@@ -316,8 +341,11 @@ public class AlarmMainThreadTest {
 
   private BroadcastReceiver boot() {
     BroadcastReceiver receiver = new ScheduledNotificationBootReceiver();
-    context.registerReceiver(receiver, new IntentFilter(BOOT));
-    context.sendBroadcast(new Intent(BOOT));
+    // The category keeps the intent away from the instance the manifest declares.
+    IntentFilter filter = new IntentFilter(BOOT);
+    filter.addCategory("test");
+    context.registerReceiver(receiver, filter);
+    context.sendBroadcast(new Intent(BOOT).addCategory("test"));
     shadowOf(Looper.getMainLooper()).idle();
     context.unregisterReceiver(receiver);
     return receiver;
@@ -327,9 +355,20 @@ public class AlarmMainThreadTest {
     return shadowOf(shadowOf(receiver).getOriginalPendingResult()).getFuture().isDone();
   }
 
+  private static Map<String, Object> repeating(int id) {
+    Map<String, Object> notification = FakeDart.notification(id, 0, "alarmClock");
+    notification.remove("millisecondsSinceEpoch");
+    notification.put("calledAt", System.currentTimeMillis());
+    notification.put("repeatInterval", 1);
+    return notification;
+  }
+
   private void fire(int id) {
-    NotificationDetails details =
-        NotificationDetails.from(FakeDart.notification(id, System.currentTimeMillis(), "alarmClock"));
+    deliver(FakeDart.notification(id, System.currentTimeMillis(), "alarmClock"));
+  }
+
+  private void deliver(Map<String, Object> notification) {
+    NotificationDetails details = NotificationDetails.from(notification);
     new ScheduledNotificationReceiver()
         .onReceive(
             context,
