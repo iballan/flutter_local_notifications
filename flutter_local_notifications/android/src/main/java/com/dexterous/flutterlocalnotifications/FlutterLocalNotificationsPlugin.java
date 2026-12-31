@@ -23,6 +23,8 @@ import android.os.Build;
 import android.os.Build.VERSION;
 import android.os.Build.VERSION_CODES;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.service.notification.StatusBarNotification;
 import android.text.Html;
 import android.text.Spannable;
@@ -83,10 +85,15 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.locks.ReentrantLock;
 
 import io.flutter.FlutterInjector;
 import io.flutter.embedding.engine.loader.FlutterLoader;
@@ -192,6 +199,21 @@ public class FlutterLocalNotificationsPlugin
   private static final String NOTIFICATION_RESPONSE_TYPE = "notificationResponseType";
   static String NOTIFICATION_DETAILS = "notificationDetails";
   static Gson gson;
+
+  /**
+   * Setting or cancelling an alarm is a synchronous call to the system server, and there can be 500
+   * of them, so they run here instead of blocking the main thread. A single thread shared by every
+   * engine and the boot receiver keeps the order in which they were requested: a cancel can never
+   * land after a later schedule.
+   */
+  private static final ExecutorService alarmExecutor = Executors.newSingleThreadExecutor();
+
+  /**
+   * Makes one alarm and its cache entry change together with respect to {@link
+   * ScheduledNotificationReceiver}, which runs on the main thread. Loops hold it for one step at a
+   * time, and it is fair, so an alarm that fires meanwhile waits for one step and not for the loop.
+   */
+  private static final ReentrantLock alarmLock = new ReentrantLock(true);
   private MethodChannel channel;
   private Context applicationContext;
   private Activity mainActivity;
@@ -237,33 +259,89 @@ public class FlutterLocalNotificationsPlugin
     return dueMs != null && dueMs < nowMs - graceMs;
   }
 
-  static void rescheduleNotifications(Context context) {
-    ArrayList<NotificationDetails> scheduledNotifications = loadScheduledNotifications(context);
-    long nowMs = System.currentTimeMillis();
-    for (NotificationDetails notificationDetails : scheduledNotifications) {
-      try {
-        if (isStale(notificationDetails, nowMs, STALE_GRACE_MS)) {
-          // Came due while the device was off; re-arming it would post it immediately.
-          removeNotificationFromCache(context, notificationDetails.id);
-        } else if (notificationDetails.repeatInterval != null) {
-          repeatNotification(context, notificationDetails, false);
-        } else if (notificationDetails.timeZoneName != null) {
-          zonedScheduleNotification(context, notificationDetails, false);
-        } else {
-          scheduleNotification(context, notificationDetails, false);
-        }
-      } catch (ExactAlarmPermissionException e) {
-        // TODO: update tag used to match name of class
-        Log.e("notification", e.getMessage());
-        removeNotificationFromCache(context, notificationDetails.id);
-      } catch (RuntimeException e) {
-        // One bad cached entry must not stop the rest from being re-armed.
-        Log.e("notification", "Failed to reschedule notification " + notificationDetails.id, e);
-      }
+  private static void withAlarmLock(Runnable step) {
+    alarmLock.lock();
+    try {
+      step.run();
+    } finally {
+      alarmLock.unlock();
     }
   }
 
+  /**
+   * Runs {@link #rescheduleNotifications} on the alarm queue, then {@code onDone} even if it threw.
+   */
+  static void rescheduleNotificationsInBackground(Context context, Runnable onDone) {
+    alarmExecutor.execute(
+        () -> {
+          try {
+            rescheduleNotifications(context);
+          } finally {
+            onDone.run();
+          }
+        });
+  }
+
+  private static void rescheduleNotifications(Context context) {
+    ArrayList<NotificationDetails> scheduledNotifications = loadScheduledNotifications(context);
+    String currentJson = null;
+    Map<Integer, NotificationDetails> current = new HashMap<>();
+    List<Integer> idsToRemove = new ArrayList<>();
+    long nowMs = System.currentTimeMillis();
+    for (NotificationDetails scheduledNotification : scheduledNotifications) {
+      alarmLock.lock();
+      try {
+        // An alarm that fired since the last step left the cache, or moved to its next date there:
+        // arming the entry loaded at the start would post it a second time.
+        String json = getScheduledNotificationsJson(context);
+        if (!json.equals(currentJson)) {
+          currentJson = json;
+          current.clear();
+          for (NotificationDetails cached : loadScheduledNotifications(context)) {
+            current.put(cached.id, cached);
+          }
+        }
+        NotificationDetails notificationDetails = current.get(scheduledNotification.id);
+        if (notificationDetails != null
+            && !rescheduleNotification(context, notificationDetails, nowMs)) {
+          idsToRemove.add(notificationDetails.id);
+        }
+      } finally {
+        alarmLock.unlock();
+      }
+    }
+    if (!idsToRemove.isEmpty()) {
+      removeNotificationsFromCache(context, idsToRemove);
+    }
+  }
+
+  /** Returns false if the notification must leave the cache instead of being set again. */
+  private static boolean rescheduleNotification(
+      Context context, NotificationDetails notificationDetails, long nowMs) {
+    try {
+      if (isStale(notificationDetails, nowMs, STALE_GRACE_MS)) {
+        // Came due while the device was off; re-arming it would post it immediately.
+        return false;
+      } else if (notificationDetails.repeatInterval != null) {
+        repeatNotification(context, notificationDetails, false);
+      } else if (notificationDetails.timeZoneName != null) {
+        zonedScheduleNotification(context, notificationDetails, false);
+      } else {
+        scheduleNotification(context, notificationDetails, false);
+      }
+    } catch (ExactAlarmPermissionException e) {
+      // TODO: update tag used to match name of class
+      Log.e("notification", e.getMessage());
+      return false;
+    } catch (RuntimeException e) {
+      // One bad cached entry must not stop the rest from being re-armed.
+      Log.e("notification", "Failed to reschedule notification " + notificationDetails.id, e);
+    }
+    return true;
+  }
+
   static void scheduleNextNotification(Context context, NotificationDetails notificationDetails) {
+    alarmLock.lock();
     try {
       if (notificationDetails.scheduledNotificationRepeatFrequency != null) {
         zonedScheduleNextNotification(context, notificationDetails);
@@ -278,6 +356,8 @@ public class FlutterLocalNotificationsPlugin
       // TODO: update tag used to match name of class
       Log.e("notification", e.getMessage());
       removeNotificationFromCache(context, notificationDetails.id);
+    } finally {
+      alarmLock.unlock();
     }
   }
 
@@ -528,11 +608,15 @@ public class FlutterLocalNotificationsPlugin
     return gson;
   }
 
+  private static String getScheduledNotificationsJson(Context context) {
+    return context
+        .getSharedPreferences(SCHEDULED_NOTIFICATIONS, Context.MODE_PRIVATE)
+        .getString(SCHEDULED_NOTIFICATIONS, null);
+  }
+
   private static ArrayList<NotificationDetails> loadScheduledNotifications(Context context) {
     ArrayList<NotificationDetails> scheduledNotifications = new ArrayList<>();
-    SharedPreferences sharedPreferences =
-        context.getSharedPreferences(SCHEDULED_NOTIFICATIONS, Context.MODE_PRIVATE);
-    String json = sharedPreferences.getString(SCHEDULED_NOTIFICATIONS, null);
+    String json = getScheduledNotificationsJson(context);
     if (json != null) {
       Gson gson = buildGson();
       Type type = new TypeToken<ArrayList<NotificationDetails>>() {}.getType();
@@ -552,15 +636,22 @@ public class FlutterLocalNotificationsPlugin
   }
 
   static void removeNotificationFromCache(Context context, Integer notificationId) {
-    ArrayList<NotificationDetails> scheduledNotifications = loadScheduledNotifications(context);
-    for (Iterator<NotificationDetails> it = scheduledNotifications.iterator(); it.hasNext(); ) {
-      NotificationDetails notificationDetails = it.next();
-      if (notificationDetails.id.equals(notificationId)) {
-        it.remove();
-        break;
+    removeNotificationsFromCache(context, Collections.singletonList(notificationId));
+  }
+
+  private static void removeNotificationsFromCache(Context context, List<Integer> notificationIds) {
+    alarmLock.lock();
+    try {
+      ArrayList<NotificationDetails> scheduledNotifications = loadScheduledNotifications(context);
+      for (Iterator<NotificationDetails> it = scheduledNotifications.iterator(); it.hasNext(); ) {
+        if (notificationIds.contains(it.next().id)) {
+          it.remove();
+        }
       }
+      saveScheduledNotifications(context, scheduledNotifications);
+    } finally {
+      alarmLock.unlock();
     }
-    saveScheduledNotifications(context, scheduledNotifications);
   }
 
   @SuppressWarnings("deprecation")
@@ -1454,8 +1545,7 @@ public class FlutterLocalNotificationsPlugin
         cancelAllNotifications(result);
         break;
       case CANCEL_ALL_PENDING_METHOD:
-        cancelScheduledNotifications();
-        result.success(null);
+        cancelScheduledNotifications(result);
         break;
       case PENDING_NOTIFICATION_REQUESTS_METHOD:
         pendingNotificationRequests(result);
@@ -1499,9 +1589,35 @@ public class FlutterLocalNotificationsPlugin
     }
   }
 
+  /**
+   * Does {@code work} after all the alarm work requested before it, away from the main thread, and
+   * answers Dart on the main thread. An exception reaches Dart as it does from {@link
+   * #onMethodCall}.
+   */
+  private void runOnAlarmQueue(Result result, Callable<Object> work) {
+    alarmExecutor.execute(
+        () -> {
+          Runnable reply;
+          try {
+            Object value = work.call();
+            reply = () -> result.success(value);
+          } catch (PluginException e) {
+            reply = () -> result.error(e.code, e.getMessage(), null);
+          } catch (Exception e) {
+            Log.e("notification", "Failed to handle method call", e);
+            reply = () -> result.error("error", e.getMessage(), null);
+          }
+          new Handler(Looper.getMainLooper()).post(reply);
+        });
+  }
+
   private void pendingNotificationRequests(Result result) {
-    ArrayList<NotificationDetails> scheduledNotifications =
-        loadScheduledNotifications(applicationContext);
+    final Context context = applicationContext;
+    runOnAlarmQueue(result, () -> getPendingNotificationRequests(context));
+  }
+
+  private static List<Map<String, Object>> getPendingNotificationRequests(Context context) {
+    ArrayList<NotificationDetails> scheduledNotifications = loadScheduledNotifications(context);
     List<Map<String, Object>> pendingNotifications = new ArrayList<>();
 
     for (NotificationDetails scheduledNotification : scheduledNotifications) {
@@ -1512,7 +1628,7 @@ public class FlutterLocalNotificationsPlugin
       pendingNotification.put("payload", scheduledNotification.payload);
       pendingNotifications.add(pendingNotification);
     }
-    result.success(pendingNotifications);
+    return pendingNotifications;
   }
 
   private void getActiveNotifications(Result result) {
@@ -1551,31 +1667,32 @@ public class FlutterLocalNotificationsPlugin
     Map<String, Object> arguments = call.arguments();
     Integer id = (Integer) arguments.get(CANCEL_ID);
     String tag = (String) arguments.get(CANCEL_TAG);
-    cancelNotification(id, tag);
-    result.success(null);
+    cancelNotification(id, tag, result);
   }
 
   private void repeat(MethodCall call, Result result) {
     NotificationDetails notificationDetails = extractNotificationDetails(result, call.arguments());
     if (notificationDetails != null) {
-      try {
-        repeatNotification(applicationContext, notificationDetails, true);
-        result.success(null);
-      } catch (PluginException e) {
-        result.error(e.code, e.getMessage(), null);
-      }
+      final Context context = applicationContext;
+      runOnAlarmQueue(
+          result,
+          () -> {
+            withAlarmLock(() -> repeatNotification(context, notificationDetails, true));
+            return null;
+          });
     }
   }
 
   private void schedule(MethodCall call, Result result) {
     NotificationDetails notificationDetails = extractNotificationDetails(result, call.arguments());
     if (notificationDetails != null) {
-      try {
-        scheduleNotification(applicationContext, notificationDetails, true);
-        result.success(null);
-      } catch (PluginException e) {
-        result.error(e.code, e.getMessage(), null);
-      }
+      final Context context = applicationContext;
+      runOnAlarmQueue(
+          result,
+          () -> {
+            withAlarmLock(() -> scheduleNotification(context, notificationDetails, true));
+            return null;
+          });
     }
   }
 
@@ -1586,12 +1703,13 @@ public class FlutterLocalNotificationsPlugin
         notificationDetails.scheduledDateTime =
             getNextFireDateMatchingDateTimeComponents(notificationDetails);
       }
-      try {
-        zonedScheduleNotification(applicationContext, notificationDetails, true);
-        result.success(null);
-      } catch (PluginException e) {
-        result.error(e.code, e.getMessage(), null);
-      }
+      final Context context = applicationContext;
+      runOnAlarmQueue(
+          result,
+          () -> {
+            withAlarmLock(() -> zonedScheduleNotification(context, notificationDetails, true));
+            return null;
+          });
     }
   }
 
@@ -1745,18 +1863,30 @@ public class FlutterLocalNotificationsPlugin
         && !isValidDrawableResource(applicationContext, icon, result, INVALID_ICON_ERROR_CODE);
   }
 
-  private void cancelNotification(Integer id, String tag) {
-    Intent intent = new Intent(applicationContext, getReceiverClass(applicationContext));
-    PendingIntent pendingIntent = getBroadcastPendingIntent(applicationContext, id, intent);
-    AlarmManager alarmManager = getAlarmManager(applicationContext);
-    alarmManager.cancel(pendingIntent);
+  private void cancelNotification(Integer id, String tag, Result result) {
+    // Not queued: a notification shown right after this call must stay.
     NotificationManagerCompat notificationManager = getNotificationManager(applicationContext);
     if (tag == null) {
       notificationManager.cancel(id);
     } else {
       notificationManager.cancel(tag, id);
     }
-    removeNotificationFromCache(applicationContext, id);
+    final Context context = applicationContext;
+    runOnAlarmQueue(
+        result,
+        () -> {
+          withAlarmLock(
+              () -> {
+                cancelAlarm(context, id);
+                removeNotificationFromCache(context, id);
+              });
+          return null;
+        });
+  }
+
+  private static void cancelAlarm(Context context, Integer id) {
+    Intent intent = new Intent(context, getReceiverClass(context));
+    getAlarmManager(context).cancel(getBroadcastPendingIntent(context, id, intent));
   }
 
   private static Class getReceiverClass(Context context) {
@@ -1776,30 +1906,48 @@ public class FlutterLocalNotificationsPlugin
   private void cancelAllNotifications(Result result) {
     NotificationManagerCompat notificationManager = getNotificationManager(applicationContext);
     notificationManager.cancelAll();
-    cancelScheduledNotifications();
-    result.success(null);
+    cancelScheduledNotifications(result);
   }
 
   /**
    * Cancels every scheduled alarm and empties the cache used to re-arm them after a reboot, but leaves notifications
    * that are already posted alone: removing a posted notification also stops the sound it is playing.
    */
-  private void cancelScheduledNotifications() {
-    ArrayList<NotificationDetails> scheduledNotifications =
-        loadScheduledNotifications(applicationContext);
-    if (scheduledNotifications == null || scheduledNotifications.isEmpty()) {
-      return;
-    }
+  private void cancelScheduledNotifications(Result result) {
+    final Context context = applicationContext;
+    runOnAlarmQueue(
+        result,
+        () -> {
+          boolean done = false;
+          while (!done) {
+            String json = getScheduledNotificationsJson(context);
+            for (NotificationDetails scheduledNotification : loadScheduledNotifications(context)) {
+              withAlarmLock(() -> cancelAlarm(context, scheduledNotification.id));
+            }
+            done = clearCacheIfUnchanged(context, json);
+          }
+          return null;
+        });
+  }
 
-    Intent intent = new Intent(applicationContext, getReceiverClass(applicationContext));
-    for (NotificationDetails scheduledNotification : scheduledNotifications) {
-      PendingIntent pendingIntent =
-          getBroadcastPendingIntent(applicationContext, scheduledNotification.id, intent);
-      AlarmManager alarmManager = getAlarmManager(applicationContext);
-      alarmManager.cancel(pendingIntent);
+  /**
+   * Returns false if an alarm fired since {@code json} was read: a repeating one was then set again,
+   * maybe after its turn to be cancelled.
+   */
+  private static boolean clearCacheIfUnchanged(Context context, String json) {
+    alarmLock.lock();
+    try {
+      String currentJson = getScheduledNotificationsJson(context);
+      if (json == null ? currentJson != null : !json.equals(currentJson)) {
+        return false;
+      }
+      if (json != null) {
+        saveScheduledNotifications(context, new ArrayList<>());
+      }
+      return true;
+    } finally {
+      alarmLock.unlock();
     }
-
-    saveScheduledNotifications(applicationContext, new ArrayList<>());
   }
 
   public void requestPermission(@NonNull PermissionRequestListener callback) {
